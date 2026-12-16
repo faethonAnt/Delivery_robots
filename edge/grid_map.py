@@ -18,7 +18,28 @@ class GridMap:
         for _, cx, cy, sx, sy, _ in world.BUILDINGS:
             self.mark_rect(cx - sx / 2, cy - sy / 2, cx + sx / 2, cy + sy / 2)
 
+        self.static_occ = self.occ.copy()
+        self.known = self._inflate(self.static_occ, 2)
+        self.refresh()
+
+    def refresh(self):
         self.inflated = self._inflate(self.occ, self.inflate_cells)
+        near = [self._inflate(self.inflated, k) for k in (1, 2, 3)]
+        self.penalty = sum(n.astype(np.int8) for n in near) - 3 * self.inflated.astype(np.int8)
+
+    def is_known_obstacle(self, x, y):
+        return bool(self.known[self.world_to_cell(x, y)])
+
+    def nearest_free(self, row, col, max_radius=10):
+        if self.is_free(row, col):
+            return row, col
+        for r in range(1, max_radius + 1):
+            ring = [(row + dr, col + dc) for dr in range(-r, r + 1) for dc in range(-r, r + 1)
+                    if max(abs(dr), abs(dc)) == r]
+            free = [c for c in ring if self.is_free(*c)]
+            if free:
+                return min(free, key=lambda c: (c[0] - row) ** 2 + (c[1] - col) ** 2)
+        return None
 
     # ---- coordinate conversion ------------------------------------------------
     def world_to_cell(self, x, y):

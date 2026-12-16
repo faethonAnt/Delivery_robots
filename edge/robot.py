@@ -19,6 +19,7 @@ class Robot:
         self.sonars = [
             sim.getObject(f"{ROBOT_PATH}/ultrasonicSensor[{i}]") for i in range(N_SONARS)
         ]
+        self._sonar_rel = [sim.getObjectMatrix(h, self.body) for h in self.sonars]
 
     # ---- simulation control ----
     def start(self):
@@ -49,6 +50,22 @@ class Robot:
             res, dist, *_ = self.sim.readProximitySensor(h)
             out.append(dist if res else None)
         return out
+
+    def sonar_hits(self, pose, indices=range(N_SONARS)):
+        x, y, yaw = pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        hits = {}
+        for i in indices:
+            res, dist, point, *_ = self.sim.readProximitySensor(self.sonars[i])
+            if not res:
+                hits[i] = None
+                continue
+            m = self._sonar_rel[i]          # 3x4 matrix, row-major
+            px, py, pz = point
+            bx = m[0] * px + m[1] * py + m[2] * pz + m[3]
+            by = m[4] * px + m[5] * py + m[6] * pz + m[7]
+            hits[i] = (dist, x + c * bx - s * by, y + s * bx + c * by)
+        return hits
 
     def front_distance(self):
         d = [x for x in (self.read_sonars()[i] for i in FRONT_SONARS) if x is not None]
