@@ -19,6 +19,7 @@ STOP_AHEAD = 0.50     # m
 CORRIDOR = 0.30       # m
 BLOCK_TIMEOUT = 15.0  # s
 MAX_TIME = 180.0      # s
+SAME_SPOT = 0.5       # m
 
 
 class PathFollower:
@@ -72,10 +73,12 @@ def _collections(sim):
     return rob, env
 
 
-def _in_collision(sim, rob, env):
+def _collision(sim, rob, env):
     r = sim.checkCollision(rob, env)
-    r = r[0] if isinstance(r, (list, tuple)) else r
-    return r > 0
+    if not isinstance(r, (list, tuple)):
+        return r > 0, None
+    handles = r[1] if len(r) > 1 and r[1] else None
+    return r[0] > 0, (handles[1] if handles and len(handles) > 1 else None)
 
 
 def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, verbose=True):
@@ -84,8 +87,9 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
     goal = world.DELIVERY_POINTS[goal_key]
     obstacles = world.sample_obstacles(seed)
     result = dict(goal=goal_key, mode=mode, seed=seed, success=False, reason="",
-                  time=0.0, planned_length=0.0, distance=0.0, collisions=0, stops=0,
-                  path=[], trajectory=[], stop_points=[], obstacles=obstacles)
+                  time=0.0, planned_length=0.0, distance=0.0, collisions=0, contact_time=0.0, stops=0,
+                  path=[], trajectory=[], stop_points=[], collision_points=[],
+                  obstacles=obstacles)
 
     place_obstacles(sim, obstacles)
     place_robot_at_hub(sim)
@@ -107,7 +111,8 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
     robot.start()
     prev = None
     blocked_since = None
-    colliding = False
+    hit_objects = set()   # each object hit counts as one collision
+    prev_t = 0.0
     try:
         while True:
             t = robot.time()
@@ -148,12 +153,22 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
             robot.drive(v, omega)
 
             if rob is not None:
-                hit = _in_collision(sim, rob, env)
-                if hit and not colliding:
-                    result["collisions"] += 1
-                    if verbose:
-                        print(f"t={t:6.2f}s  COLLISION at ({x:.2f}, {y:.2f})")
-                colliding = hit
+                touching, obj = _collision(sim, rob, env)
+                if touching:
+                    if obj is not None:
+                        new_hit = obj not in hit_objects
+                        hit_objects.add(obj)
+                    else:
+                        new_hit = all(math.dist((x, y), p) > SAME_SPOT
+                                      for p in result["collision_points"])
+                    if new_hit:
+                        result["collisions"] += 1
+                        result["collision_points"].append((round(x, 3), round(y, 3)))
+                        if verbose:
+                            name = sim.getObjectAlias(obj) if obj is not None else "?"
+                            print(f"t={t:6.2f}s  COLLISION with {name} at ({x:.2f}, {y:.2f})")
+                    result["contact_time"] += t - prev_t
+            prev_t = t
 
             if on_tick:
                 on_tick(t, pose, v, omega, blocked)
@@ -161,6 +176,7 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
     finally:
         result["time"] = round(robot.time(), 2)
         result["distance"] = round(result["distance"], 3)
+        result["contact_time"] = round(result["contact_time"], 2)
         robot.stop()
         if rob is not None:
             sim.destroyCollection(rob)
