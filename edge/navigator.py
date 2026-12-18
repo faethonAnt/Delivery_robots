@@ -1,9 +1,12 @@
 import math
+import time
 
 import world
 from build_scene import place_obstacles, place_robot_at_hub
 from planner import astar, path_length
 from robot import wrap_angle
+
+MODES = ("baseline", "improved", "blind")
 
 # ---- controller -----------------
 V_MAX = 0.35          # m/s
@@ -21,11 +24,20 @@ BLOCK_TIMEOUT = 15.0  # s
 MAX_TIME = 180.0      # s
 SAME_SPOT = 0.5       # m
 
+# ---- replanning (improved mode) ----------
+MAP_SONARS = range(8)       # front half
+MAP_RANGE = 1.0             # m
+MARK_RADIUS = 0.10          # m
+CHECK_AHEAD = 30            # path points = 3 m
+IGNORE_NEAR = 0.35          # m
+REPLAN_INTERVAL = 0.5       # s
+
 
 class PathFollower:
 
-    def __init__(self, path):
+    def __init__(self, path, tight=False):
         self.path = path
+        self.tight = tight
         self.idx = 0
 
     def command(self, x, y, yaw):
@@ -45,6 +57,12 @@ class PathFollower:
             v = min(v, 0.5 * math.dist((x, y), p[-1]) + 0.05)   # slow down at the goal
         return v, omega
 
+    def blocked_ahead(self, x, y, grid):
+        for q in self.path[self.idx:self.idx + CHECK_AHEAD]:
+            if math.dist(q, (x, y)) > IGNORE_NEAR and not grid.is_free_world(*q, self.tight):
+                return True
+        return False
+
 
 def obstacle_ahead(hits, pose, grid):
     """True if any unknown echo lies in the rectangle in front of the robot."""
@@ -61,6 +79,16 @@ def obstacle_ahead(hits, pose, grid):
         if 0 < fwd < STOP_AHEAD and abs(side) < CORRIDOR:
             return True
     return False
+
+
+def learn_obstacles(hits, grid):
+    changed = False
+    for hit in hits:
+        if hit and hit[0] < MAP_RANGE and not grid.is_known_obstacle(hit[1], hit[2]):
+            changed |= grid.mark_obstacle(hit[1], hit[2], MARK_RADIUS)
+    if changed:
+        grid.refresh()
+    return changed
 
 
 def _collections(sim):
@@ -81,20 +109,36 @@ def _collision(sim, rob, env):
     return r[0] > 0, (handles[1] if handles and len(handles) > 1 else None)
 
 
+def _plan(grid, start, goal, result, allow_squeeze=False):
+    t0 = time.perf_counter()
+    tight = False
+    path = astar(grid, start, goal)
+    if path is None and allow_squeeze:
+        tight = True
+        path = astar(grid, start, goal, tight=True)
+        if path is not None:
+            result["squeezes"] += 1
+    result["plan_ms"].append(round((time.perf_counter() - t0) * 1000, 1))
+    return path, tight
+
+
 def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, verbose=True):
     """Run one delivery and return a result dict (also used by the experiment runner)."""
+    assert mode in MODES, mode
     sim = robot.sim
     goal = world.DELIVERY_POINTS[goal_key]
     obstacles = world.sample_obstacles(seed)
+    grid = grid.copy()          # own map per run
     result = dict(goal=goal_key, mode=mode, seed=seed, success=False, reason="",
-                  time=0.0, planned_length=0.0, distance=0.0, collisions=0, contact_time=0.0, stops=0,
-                  path=[], trajectory=[], stop_points=[], collision_points=[],
-                  obstacles=obstacles)
+                  time=0.0, planned_length=0.0, distance=0.0, collisions=0, contact_time=0.0,
+                  stops=0, replans=0, squeezes=0, plan_ms=[],
+                  path=[], replanned_paths=[], trajectory=[], stop_points=[],
+                  replan_points=[], collision_points=[], learned=[], obstacles=obstacles)
 
     place_obstacles(sim, obstacles)
     place_robot_at_hub(sim)
 
-    path = astar(grid, world.HUB, goal)
+    path, _ = _plan(grid, world.HUB, goal, result)
     if path is None:
         result["reason"] = "no_path"
         return result
@@ -111,6 +155,8 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
     robot.start()
     prev = None
     blocked_since = None
+    last_replan = -math.inf
+    waiting = False
     hit_objects = set()   # each object hit counts as one collision
     prev_t = 0.0
     try:
@@ -130,14 +176,41 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
                 result["reason"] = "timeout"
                 break
 
+            if mode == "improved":
+                hits = robot.sonar_hits(pose, MAP_SONARS)
+                map_changed = learn_obstacles(hits.values(), grid)
+                front = [hits[i] for i in FRONT_SONARS]
+            else:
+                map_changed = False
+                front = [] if mode == "blind" else robot.sonar_hits(pose, FRONT_SONARS).values()
+
+            blocked = obstacle_ahead(front, pose, grid)
+
+            if (mode == "improved" and (blocked or map_changed)
+                    and t - last_replan >= REPLAN_INTERVAL
+                    and (blocked or follower.blocked_ahead(x, y, grid))):
+                last_replan = t
+                new_path, tight = _plan(grid, (x, y), goal, result, allow_squeeze=True)
+                if new_path:
+                    waiting = False
+                    follower = PathFollower(new_path, tight)
+                    result["replans"] += 1
+                    result["replanned_paths"].append(new_path)
+                    result["replan_points"].append((round(x, 3), round(y, 3)))
+                    if verbose:
+                        print(f"t={t:6.2f}s  REPLAN #{result['replans']} at ({x:.2f}, {y:.2f}), "
+                              f"new route {path_length(new_path):.1f} m{' (squeeze)' if tight else ''}, "
+                              f"A* {result['plan_ms'][-1]} ms")
+                elif not waiting:
+                    waiting = True
+                    if verbose:
+                        print(f"t={t:6.2f}s  no route around the obstacle, waiting")
+
             v, omega = follower.command(x, y, yaw)
-
-
-
-            blocked = mode != "blind" and obstacle_ahead(
-                robot.sonar_hits(pose, FRONT_SONARS).values(), pose, grid)
             if blocked:
-                v = omega = 0.0
+                v = 0.0
+                if mode != "improved":
+                    omega = 0.0   # improved may turn towards the new route
                 if blocked_since is None:
                     blocked_since = t
                     result["stops"] += 1
@@ -177,6 +250,7 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
         result["time"] = round(robot.time(), 2)
         result["distance"] = round(result["distance"], 3)
         result["contact_time"] = round(result["contact_time"], 2)
+        result["learned"] = grid.learned_points()
         robot.stop()
         if rob is not None:
             sim.destroyCollection(rob)

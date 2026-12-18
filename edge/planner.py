@@ -6,13 +6,13 @@ NEIGHBOURS = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
               (-1, -1, SQRT2), (-1, 1, SQRT2), (1, -1, SQRT2), (1, 1, SQRT2)]
 
 
-def astar(grid, start_xy, goal_xy, clearance_weight=0.5):
+def astar(grid, start_xy, goal_xy, clearance_weight=0.5, tight=False):
     """Plan from start_xy to goal_xy (world coordinates).
 
     Returns a list of (x, y) points spaced one cell apart, or None if no path exists.
     """
-    start = grid.nearest_free(*grid.world_to_cell(*start_xy))
-    goal = grid.nearest_free(*grid.world_to_cell(*goal_xy))
+    start = grid.nearest_free(*grid.world_to_cell(*start_xy), tight=tight)
+    goal = grid.nearest_free(*grid.world_to_cell(*goal_xy), tight=tight)
     if start is None or goal is None:
         return None
 
@@ -32,9 +32,9 @@ def astar(grid, start_xy, goal_xy, clearance_weight=0.5):
         r, c = cur
         for dr, dc, step in NEIGHBOURS:
             nxt = (r + dr, c + dc)
-            if not grid.is_free(*nxt):
+            if not grid.is_free(*nxt, tight):
                 continue
-            if dr and dc and not (grid.is_free(r + dr, c) and grid.is_free(r, c + dc)):
+            if dr and dc and not (grid.is_free(r + dr, c, tight) and grid.is_free(r, c + dc, tight)):
                 continue
             new_cost = cost + step * (1 + clearance_weight * grid.penalty[nxt])
             if new_cost < best.get(nxt, math.inf):
