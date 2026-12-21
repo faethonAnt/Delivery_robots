@@ -2,6 +2,7 @@ import math
 import time
 
 import world
+from health import BATTERY_CRITICAL, TEMP_RESUME, TEMP_STOP, Health
 from build_scene import place_obstacles, place_robot_at_hub
 from planner import astar, path_length
 from robot import wrap_angle
@@ -21,8 +22,12 @@ FRONT_SONARS = (1, 2, 3, 4, 5, 6)
 STOP_AHEAD = 0.50     # m
 CORRIDOR = 0.30       # m
 BLOCK_TIMEOUT = 15.0  # s
-MAX_TIME = 180.0      # s
+MAX_TIME = 240.0      # s
 SAME_SPOT = 0.5       # m
+
+# ---- health decisions ----------
+ENERGY_CHECK_INTERVAL = 2.0   # s
+ENERGY_MARGIN = 1.2
 
 # ---- replanning (improved mode) ----------
 MAP_SONARS = range(8)       # front half
@@ -122,18 +127,30 @@ def _plan(grid, start, goal, result, allow_squeeze=False):
     return path, tight
 
 
-def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, verbose=True):
-    """Run one delivery and return a result dict (also used by the experiment runner)."""
+def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
+                 motor_fault_at=None, battery_fault_at=None, on_tick=None, verbose=True):
     assert mode in MODES, mode
     sim = robot.sim
     goal = world.DELIVERY_POINTS[goal_key]
     obstacles = world.sample_obstacles(seed)
     grid = grid.copy()          # own map per run
+    health = Health(battery=battery, motor_fault_at=motor_fault_at,
+                    battery_fault_at=battery_fault_at, seed=seed,
+                    v_max=V_MAX, w_max=W_MAX)
     result = dict(goal=goal_key, mode=mode, seed=seed, success=False, reason="",
                   time=0.0, planned_length=0.0, distance=0.0, collisions=0, contact_time=0.0,
                   stops=0, replans=0, squeezes=0, plan_ms=[],
+                  battery_start=battery, battery_end=battery, max_motor_temp=0.0,
+                  thermal_pauses=0, events=[], health=[],
                   path=[], replanned_paths=[], trajectory=[], stop_points=[],
                   replan_points=[], collision_points=[], learned=[], obstacles=obstacles)
+
+    def log_event(t, kind, value=0.0, **extra):
+        ev = dict(t=round(t, 2), type=kind, value=round(value, 2), **extra)
+        result["events"].append(ev)
+        if verbose:
+            more = "".join(f", {k}={v}" for k, v in extra.items())
+            print(f"t={t:6.2f}s  EVENT {kind} ({value:.1f}{more})")
 
     place_obstacles(sim, obstacles)
     place_robot_at_hub(sim)
@@ -145,6 +162,8 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
     result["path"] = path
     result["planned_length"] = round(path_length(path), 3)
     follower = PathFollower(path)
+    home = astar(grid, goal, world.HUB)
+    return_length = path_length(home) if home else result["planned_length"]
 
     try:
         rob, env = _collections(sim)
@@ -152,29 +171,74 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
         print(f"! collision checking disabled ({e})")
         rob = env = None
 
+    mission, target = "deliver", goal
+    cooling = False
     robot.start()
     prev = None
     blocked_since = None
     last_replan = -math.inf
+    last_energy_check = -math.inf
     waiting = False
     hit_objects = set()   # each object hit counts as one collision
     prev_t = 0.0
+    v = omega = 0.0
     try:
         while True:
             t = robot.time()
             pose = robot.get_pose()
             x, y, yaw = pose
+            dt = t - prev_t
+            step_dist = math.dist(prev, (x, y)) if prev else 0.0
+            speed = step_dist / dt if dt > 0 else 0.0
             result["trajectory"].append((round(t, 2), round(x, 3), round(y, 3)))
-            if prev:
-                result["distance"] += math.dist(prev, (x, y))
+            result["distance"] += step_dist
             prev = (x, y)
 
-            if math.dist((x, y), goal) < GOAL_TOL:
-                result.update(success=True, reason="delivered")
+            if math.dist((x, y), target) < GOAL_TOL:
+                if mission == "deliver":
+                    result.update(success=True, reason="delivered")
+                    log_event(t, "delivered")
+                else:
+                    result["reason"] = "returned_to_hub"
+                    log_event(t, "arrived_at_hub")
                 break
             if t > MAX_TIME:
                 result["reason"] = "timeout"
                 break
+
+            for ev in health.update(t, dt, v, omega, speed, x, y, expect_motion=not cooling):
+                log_event(ev["t"], ev["type"], ev["value"])
+            result["health"].append((round(t, 2), round(health.battery, 2),
+                                     round(health.motor_temp, 2)))
+            if health.true_battery <= 0:
+                result["reason"] = "battery_empty"
+                log_event(t, "battery_empty")
+                break
+
+            # return to hub if the battery can't cover the rest + the way back
+            if mission == "deliver" and t - last_energy_check >= ENERGY_CHECK_INTERVAL:
+                last_energy_check = t
+                remaining = path_length(follower.path[follower.idx:]) + return_length
+                needed = remaining * health.drain_per_meter() * ENERGY_MARGIN
+                if health.battery - needed < BATTERY_CRITICAL:
+                    home, tight = _plan(grid, (x, y), world.HUB, result,
+                                        allow_squeeze=(mode == "improved"))
+                    if home:
+                        mission, target = "return", world.HUB
+                        follower = PathFollower(home, tight)
+                        result["replanned_paths"].append(home)
+                        log_event(t, "return_to_hub", health.battery,
+                                  reason="not enough battery to deliver and get back",
+                                  needed=round(needed, 1))
+
+            # thermal protection
+            if not cooling and health.motor_temp >= TEMP_STOP:
+                cooling = True
+                result["thermal_pauses"] += 1
+                log_event(t, "thermal_pause", health.motor_temp)
+            elif cooling and health.motor_temp <= TEMP_RESUME:
+                cooling = False
+                log_event(t, "thermal_resume", health.motor_temp)
 
             if mode == "improved":
                 hits = robot.sonar_hits(pose, MAP_SONARS)
@@ -190,7 +254,7 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
                     and t - last_replan >= REPLAN_INTERVAL
                     and (blocked or follower.blocked_ahead(x, y, grid))):
                 last_replan = t
-                new_path, tight = _plan(grid, (x, y), goal, result, allow_squeeze=True)
+                new_path, tight = _plan(grid, (x, y), target, result, allow_squeeze=True)
                 if new_path:
                     waiting = False
                     follower = PathFollower(new_path, tight)
@@ -207,7 +271,10 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
                         print(f"t={t:6.2f}s  no route around the obstacle, waiting")
 
             v, omega = follower.command(x, y, yaw)
-            if blocked:
+            if cooling:
+                v = omega = 0.0
+                blocked_since = None
+            elif blocked:
                 v = 0.0
                 if mode != "improved":
                     omega = 0.0   # improved may turn towards the new route
@@ -240,16 +307,23 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, on_tick=None, v
                         if verbose:
                             name = sim.getObjectAlias(obj) if obj is not None else "?"
                             print(f"t={t:6.2f}s  COLLISION with {name} at ({x:.2f}, {y:.2f})")
-                    result["contact_time"] += t - prev_t
+                    result["contact_time"] += dt
             prev_t = t
 
             if on_tick:
-                on_tick(t, pose, v, omega, blocked)
+                status = ("COOLING" if cooling else "BLOCKED" if blocked
+                          else "DELIVERING" if mission == "deliver" else "RETURNING")
+                on_tick(dict(t=round(t, 2), x=round(x, 3), y=round(y, 3), yaw=round(yaw, 3),
+                             v=round(v, 3), omega=round(omega, 3), status=status,
+                             goal=goal_key, battery=round(health.battery, 2),
+                             motor_temp=round(health.motor_temp, 2)))
             robot.step()
     finally:
         result["time"] = round(robot.time(), 2)
         result["distance"] = round(result["distance"], 3)
         result["contact_time"] = round(result["contact_time"], 2)
+        result["battery_end"] = round(health.battery, 2)
+        result["max_motor_temp"] = round(health.max_temp, 1)
         result["learned"] = grid.learned_points()
         robot.stop()
         if rob is not None:
