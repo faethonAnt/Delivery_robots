@@ -6,6 +6,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 import health
+import settings
 import world
 from grid_map import GridMap
 from navigator import MODES, run_delivery
@@ -92,13 +93,33 @@ def main():
                     help="sim time (s) at which a motor fault starts")
     ap.add_argument("--battery-fault-at", type=float, default=None,
                     help="sim time (s) at which the battery suddenly loses 20 points")
+    ap.add_argument("--tb", action="store_true",
+                    help="send telemetry to ThingsBoard over MQTT")
+    ap.add_argument("--realtime", action="store_true",
+                    help="run at real-time speed (with --tb)")
     args = ap.parse_args()
 
     grid = GridMap()
     robot = Robot()
-    r = run_delivery(robot, grid, args.goal, mode=args.mode, seed=args.seed,
-                     battery=args.battery, motor_fault_at=args.motor_fault_at,
-                     battery_fault_at=args.battery_fault_at)
+    hooks, link, pub = {}, None, None
+    if args.tb:
+        from mqtt_link import TBLink
+        from telemetry import TelemetryPublisher
+        link = TBLink(**settings.tb_mqtt()).connect()
+        pub = TelemetryPublisher(link, realtime=args.realtime)
+        pub.start(args.mode, args.goal, args.seed)
+        hooks = dict(on_tick=pub.on_tick, on_event=pub.on_event, commands=link.poll_commands)
+    try:
+        r = run_delivery(robot, grid, args.goal, mode=args.mode, seed=args.seed,
+                         battery=args.battery, motor_fault_at=args.motor_fault_at,
+                         battery_fault_at=args.battery_fault_at, **hooks)
+    finally:
+        if link:
+            if "r" in locals():
+                pub.finish(r)
+            import time
+            time.sleep(1.0)                 # wait for the last PUBACKs
+            link.close()
 
     print("\n--- result ---")
     for k in ("goal", "mode", "seed", "success", "reason", "time",
@@ -112,6 +133,9 @@ def main():
     print(f"{'events':15s} " + (", ".join(f"{e['type']}@{e['t']}s" for e in r["events"]) or "-"))
     out = plot_run(grid, r)
     print(f"plot           {out}")
+    if link:
+        print(f"{'MQTT':15s} {link.stats['published']} messages sent, "
+              f"{link.stats['acked']} acknowledged, {link.stats['commands']} commands received")
     print(f"health plot    {plot_health(r, out)}")
 
 

@@ -128,7 +128,8 @@ def _plan(grid, start, goal, result, allow_squeeze=False):
 
 
 def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
-                 motor_fault_at=None, battery_fault_at=None, on_tick=None, verbose=True):
+                 motor_fault_at=None, battery_fault_at=None, on_tick=None, on_event=None,
+                 commands=None, verbose=True):
     assert mode in MODES, mode
     sim = robot.sim
     goal = world.DELIVERY_POINTS[goal_key]
@@ -148,6 +149,8 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
     def log_event(t, kind, value=0.0, **extra):
         ev = dict(t=round(t, 2), type=kind, value=round(value, 2), **extra)
         result["events"].append(ev)
+        if on_event:
+            on_event(ev)
         if verbose:
             more = "".join(f", {k}={v}" for k, v in extra.items())
             print(f"t={t:6.2f}s  EVENT {kind} ({value:.1f}{more})")
@@ -173,6 +176,7 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
 
     mission, target = "deliver", goal
     cooling = False
+    paused = False
     robot.start()
     prev = None
     blocked_since = None
@@ -206,7 +210,28 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
                 result["reason"] = "timeout"
                 break
 
-            for ev in health.update(t, dt, v, omega, speed, x, y, expect_motion=not cooling):
+            # operator commands from the cloud
+            for cmd in (commands() if commands else []):
+                method = cmd.get("method")
+                if method == "pause" and not paused:
+                    paused = True
+                    log_event(t, "operator_pause")
+                elif method == "resume" and paused:
+                    paused = False
+                    log_event(t, "operator_resume")
+                elif method == "return_to_hub" and mission == "deliver":
+                    home, tight = _plan(grid, (x, y), world.HUB, result,
+                                        allow_squeeze=(mode == "improved"))
+                    if home:
+                        mission, target = "return", world.HUB
+                        follower = PathFollower(home, tight)
+                        result["replanned_paths"].append(home)
+                        log_event(t, "return_to_hub", health.battery, reason="operator command")
+                elif verbose:
+                    print(f"t={t:6.2f}s  ignored command {method!r}")
+
+            for ev in health.update(t, dt, v, omega, speed, x, y,
+                                    expect_motion=not (cooling or paused)):
                 log_event(ev["t"], ev["type"], ev["value"])
             result["health"].append((round(t, 2), round(health.battery, 2),
                                      round(health.motor_temp, 2)))
@@ -271,7 +296,7 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
                         print(f"t={t:6.2f}s  no route around the obstacle, waiting")
 
             v, omega = follower.command(x, y, yaw)
-            if cooling:
+            if cooling or paused:
                 v = omega = 0.0
                 blocked_since = None
             elif blocked:
@@ -311,7 +336,7 @@ def run_delivery(robot, grid, goal_key, mode="baseline", seed=0, battery=100.0,
             prev_t = t
 
             if on_tick:
-                status = ("COOLING" if cooling else "BLOCKED" if blocked
+                status = ("PAUSED" if paused else "COOLING" if cooling else "BLOCKED" if blocked
                           else "DELIVERING" if mission == "deliver" else "RETURNING")
                 on_tick(dict(t=round(t, 2), x=round(x, 3), y=round(y, 3), yaw=round(yaw, 3),
                              v=round(v, 3), omega=round(omega, 3), status=status,

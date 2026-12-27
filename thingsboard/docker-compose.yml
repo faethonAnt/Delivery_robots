@@ -1,0 +1,63 @@
+# ThingsBoard CE + PostgreSQL for the delivery-robot project (local development).
+# Based on the official compose file: https://thingsboard.io/docs/installation/docker/
+#
+# First time only (creates the database and demo users):
+#     ./gen_certs.sh
+#     docker compose run --rm -e INSTALL_TB=true -e LOAD_DEMO=true thingsboard-ce
+# Then:
+#     docker compose up -d          # start   (UI: http://localhost:8080, may take ~1 min)
+#     docker compose down           # stop    (data is kept in the tb-postgres-data volume)
+#
+# Login: tenant@thingsboard.org / tenant
+services:
+
+  postgres:
+    restart: always
+    image: "postgres:18"
+    ports:
+      - "5432"
+    environment:
+      POSTGRES_DB: thingsboard
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d thingsboard"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  thingsboard-ce:
+    restart: always
+    image: "thingsboard/tb-node:4.3.1.7"
+    ports:
+      - "8080:8080"     # web UI + REST API
+      - "1883:1883"     # MQTT (plain, for debugging only)
+      - "8883:8883"     # MQTT over TLS (what the robot uses)
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "100m"
+        max-file: "10"
+    volumes:
+      - ./certs:/certs:ro          # server.pem + server_key.pem from gen_certs.sh
+    environment:
+      TB_SERVICE_ID: tb-ce-node
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/thingsboard
+      SPRING_DATASOURCE_PASSWORD: postgres
+      # MQTT over TLS (one-way: the robot checks the server certificate,
+      # and authenticates itself with its device access token)
+      MQTT_SSL_ENABLED: "true"
+      MQTT_SSL_BIND_PORT: "8883"
+      MQTT_SSL_CREDENTIALS_TYPE: "PEM"
+      MQTT_SSL_PEM_CERT: "/certs/server.pem"
+      MQTT_SSL_PEM_KEY: "/certs/server_key.pem"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  postgres-data:
+    name: tb-postgres-data
+    driver: local
